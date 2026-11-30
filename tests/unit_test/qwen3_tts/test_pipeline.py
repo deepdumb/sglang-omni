@@ -10099,6 +10099,7 @@ def test_qwen3_tts_predictor_overwrites_reused_outputs(
     talker.output_embeds = torch.full((5, 8), float("nan"), dtype=dtype)
     talker.predictor_projected_embeddings = None
     talker.sub_has_sampled_rows = False
+    talker.sub_sampler_scratch = None
     talker.sub_batch_size = 5
     embeddings = [
         torch.nn.Embedding.from_pretrained(
