@@ -5437,6 +5437,74 @@ def test_qwen3_tts_whole_utterance_graph_miss_keeps_tokenizer_fallback(
     ] == [[float(index + 1)] * (frames * 4) for index in range(request_count)]
 
 
+def make_whole_request_payloads(frame_lengths: tuple[int, ...]) -> list[StagePayload]:
+    payloads = []
+    for index, frames in enumerate(frame_lengths):
+        payload = make_payload(inputs=str(index))
+        payload.data = Qwen3TTSState(
+            audio_codes=torch.arange(frames * 2).view(frames, 2) + index,
+        ).to_dict()
+        payloads.append(payload)
+    return payloads
+
+
+def test_qwen3_tts_batch_one_graphs_replay_each_request_of_a_batch() -> None:
+    """A batch whose size has no graph replays the batch-1 graphs per request instead of the eager decode."""
+    tokenizer = FakeQwen3TTSSpeechTokenizer()
+    tokenizer.model.decode_upsample_rate = tokenizer.model.decoder.total_upsample
+    tokenizer.model.config = SimpleNamespace(
+        decoder_config=SimpleNamespace(num_quantizers=2)
+    )
+    scheduler = Qwen3TTSStreamingVocoderScheduler(tokenizer, device="cpu")
+    frame_lengths = (2, 3, 1)
+    expected = asyncio.run(
+        scheduler.vocode_payloads(make_whole_request_payloads(frame_lengths))
+    )
+    graphs = scheduler.full_decode_graphs
+    graphs.batch_sizes = (1,)
+    graphs.pad_frames = True
+    static_input = torch.zeros((1, 2, 4), dtype=torch.long)
+    static_output = torch.zeros((1, 1, 16))
+    replayed_inputs: list[torch.Tensor] = []
+
+    class Replay:
+        def replay(self) -> None:
+            replayed_inputs.append(static_input.clone())
+            static_output.copy_(tokenizer.model.decoder(static_input))
+
+    graphs.graphs[(4, 1)] = Replay()
+    graphs.inputs[(4, 1)] = static_input
+    graphs.outputs[(4, 1)] = static_output
+
+    actual = asyncio.run(
+        scheduler.vocode_payloads(make_whole_request_payloads(frame_lengths))
+    )
+
+    assert len(replayed_inputs) == len(frame_lengths)
+    assert [result.data["audio_waveform"] for result in actual] == [
+        result.data["audio_waveform"] for result in expected
+    ]
+
+
+def test_qwen3_tts_platform_graphs_capture_on_first_decode() -> None:
+    """XPU graphs captured before the TTS engine initialises fault on replay, so warm-up leaves them to the first decode."""
+    tokenizer = FakeQwen3TTSSpeechTokenizer()
+    scheduler = Qwen3TTSStreamingVocoderScheduler(
+        tokenizer, device="cpu", async_decode=False
+    )
+    scheduler.uses_platform_full_decode_graphs = True
+    scheduler.full_decode_graphs.enabled = True
+    captures: list[int] = []
+    scheduler.full_decode_graphs.capture = lambda: captures.append(len(captures))
+
+    scheduler.warmup_now()
+    assert captures == []
+    asyncio.run(scheduler.vocode_payloads(make_whole_request_payloads((2,))))
+    asyncio.run(scheduler.vocode_payloads(make_whole_request_payloads((3,))))
+
+    assert captures == [0]
+
+
 def test_qwen3_tts_vocoder_deterministic_mode_keeps_one_followup_worker() -> None:
     """Deterministic byte identity is qualified against serialized decoding."""
     scheduler = Qwen3TTSStreamingVocoderScheduler(

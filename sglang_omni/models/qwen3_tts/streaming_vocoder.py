@@ -951,9 +951,14 @@ class Qwen3TTSStreamingVocoderScheduler(
             and incremental_codec_cuda_graph_window_frames
             and self.device.type == "cuda"
         )
+        self.uses_platform_full_decode_graphs = bool(
+            tts_model_size == "1b7"
+            and self.device.type == current_platform.device_type
+            and current_platform.enable_tts_vocoder_full_decode_graph()
+        )
         full_decode_graphs_enabled = bool(
             initial_cuda_graph
-            and self.device.type == "cuda"
+            and (self.device.type == "cuda" or self.uses_platform_full_decode_graphs)
             and num_quantizers > 0
             and not self.deterministic_inference
             and tts_model_size in {"0b6", "1b7"}
@@ -975,9 +980,13 @@ class Qwen3TTSStreamingVocoderScheduler(
             if self.full_decode_chunk_frames
             else QWEN3_TTS_FULL_DECODE_GRAPH_MAX_FRAMES
         )
-        max_full_decode_requests = (
-            2 if tts_model_size == "0b6" else QWEN3_TTS_FULL_DECODE_GRAPH_MAX_REQUESTS
-        )
+        if self.uses_platform_full_decode_graphs:
+            # note (jagdish): XPU spends about 3 s compiling each new conv shape at capture, so it captures batch 1 and replays it per request.
+            max_full_decode_requests = 1
+        elif tts_model_size == "0b6":
+            max_full_decode_requests = 2
+        else:
+            max_full_decode_requests = QWEN3_TTS_FULL_DECODE_GRAPH_MAX_REQUESTS
         self.full_decode_graphs = Qwen3TTSInitialDecodeGraphs(
             self.decoder,
             device=self.device,
@@ -999,6 +1008,7 @@ class Qwen3TTSStreamingVocoderScheduler(
             # note (Zhuofeng-Li): retain exact 0.6B shapes after higher WER in its three-seed bucketed check.
             pad_frames=tts_model_size == "1b7",
         )
+        self.capture_full_decode_graphs_on_first_decode = False
         self.samples_per_frame = int(self.decoder.total_upsample)
         self.stream_stride = int(stream_stride)
         self.stream_followup_stride = int(stream_followup_stride)
@@ -1448,6 +1458,11 @@ class Qwen3TTSStreamingVocoderScheduler(
 
     def warmup_now(self) -> None:
         if not self.async_decode:
+            # note (jagdish): XPU graphs captured before the TTS engine initialises in this process fault in Level Zero on replay.
+            self.capture_full_decode_graphs_on_first_decode = (
+                self.uses_platform_full_decode_graphs
+                and self.full_decode_graphs.enabled
+            )
             return
         else:
             pass
@@ -4014,6 +4029,11 @@ class Qwen3TTSStreamingVocoderScheduler(
             else:
                 pass
             codes.append(torch.as_tensor(state.audio_codes, dtype=torch.long))
+        if self.capture_full_decode_graphs_on_first_decode:
+            self.capture_full_decode_graphs_on_first_decode = False
+            self.full_decode_graphs.capture()
+        else:
+            pass
         if self.deterministic_inference:
             wavs = []
             for item in codes:
@@ -4087,6 +4107,33 @@ class Qwen3TTSStreamingVocoderScheduler(
                     waveform[0, :length].to(torch.float32).detach().cpu().numpy()
                     for waveform, length in zip(audio_values, audio_lengths)
                 ]
+            sample_rate = self.sample_rate
+        elif (
+            self.full_decode_graphs.batch_sizes == (1,)
+            and self.full_decode_graphs.graphs
+            and all(
+                self.full_decode_graphs.graph_shape(int(code.shape[0]), 1) is not None
+                for code in codes
+            )
+        ):
+            # note (jagdish): one batch-1 decode already fills an XPU, and the eager decode compiles kernels for every new length.
+            wavs = []
+            with torch.inference_mode():
+                for code in codes:
+                    audio_values = self.full_decode_graphs.decode(
+                        code.to(self.device).clamp_min(0).T.unsqueeze(0)
+                    )
+                    assert audio_values is not None
+                    sample_count = int(code.shape[0]) * int(
+                        self.tokenizer.model.decode_upsample_rate
+                    )
+                    wavs.append(
+                        audio_values[0, 0, :sample_count]
+                        .to(torch.float32)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
             sample_rate = self.sample_rate
         else:
             wavs, sample_rate = self.tokenizer.decode(

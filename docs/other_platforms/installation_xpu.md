@@ -303,6 +303,8 @@ Triton compiles and tunes the decoder's mamba kernels on the first requests, whi
 
 Qwen3-TTS automatically selects the `intel_xpu` attention backend when the platform and the engine stage device are both XPU. Setting any of `attention_backend`, `prefill_attention_backend`, or `decode_attention_backend` in `server_args_overrides` takes precedence over this default. CPU stages on an XPU host are unaffected.
 
+On XPU the 1.7B Base vocoder replays whole-utterance decode graphs, one per 16-frame bucket up to 256 codec frames (the reference audio counts toward this), so a request of a new length does not compile new convolution kernels. The graphs are captured during the first request, normally the server's startup warm-up, which adds about 50 seconds to startup. Longer requests, the 0.6B models and the CustomVoice and VoiceDesign models decode without graphs.
+
 Qwen3-TTS needs the upstream `qwen-tts` package. The Docker image includes it; in an existing XPU environment,
 install it here, because `pyproject_xpu.toml` deliberately does not pin it.
 `--no-deps` is required on both lines: `qwen-tts` pins Transformers 4.57.3, which
