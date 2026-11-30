@@ -270,6 +270,10 @@ class OmniPlatform(DeviceMixin):
         warmup captures."""
         return True
 
+    def enable_tts_decode_lookahead(self) -> bool:
+        """Whether the Qwen3-TTS engine launches a decode step before reading the previous step's results."""
+        return False
+
     def enable_thinker_decode_graph(self) -> bool:
         return True
 

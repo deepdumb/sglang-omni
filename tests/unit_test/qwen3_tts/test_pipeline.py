@@ -9609,6 +9609,7 @@ def test_qwen3_tts_collect_codes_excludes_semantic_eos(
 
     runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
     runner.has_pending_code_step = False
+    runner.resolved_launch = None
 
     def code_predictor_forward(layer0_codes, hidden, semantic_positions=None):
         assert layer0_codes.tolist() == [[7], [42]]
@@ -9737,6 +9738,7 @@ def test_qwen3_tts_steady_decode_reports_cuda_graph_ready(
 
     runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
     runner.tp_worker = FakeTPWorker()
+    runner.resolved_launch = None
     runner.output_processor = FakeOutputProcessor()
     runner.device = torch.device("cpu")
     runner.row_ids_cache = None
@@ -9760,6 +9762,7 @@ def test_qwen3_tts_steady_decode_reports_cuda_graph_ready(
     schedule_batch = SimpleNamespace(
         forward_mode=SimpleNamespace(is_extend=lambda: False),
         is_prefill_only=False,
+        sampling_info=None,
     )
 
     output = runner.execute(

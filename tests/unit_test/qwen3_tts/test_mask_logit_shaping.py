@@ -31,12 +31,13 @@ def make_runner(
 
 
 def make_scheduled_request(
-    *, mask_leading_silence: bool, generated_frames: int
+    *, mask_leading_silence: bool, generated_frames: int, unresolved_launches: int = 0
 ) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         data=types.SimpleNamespace(
             mask_leading_silence=mask_leading_silence,
             output_codes=[torch.zeros(16)] * generated_frames,
+            unresolved_launches=unresolved_launches,
         )
     )
 
@@ -131,6 +132,28 @@ def test_qwen3_tts_holds_codec_eos_until_the_second_frame() -> None:
 
     assert torch.isneginf(logits[:2, codec_eos]).all()
     assert torch.equal(logits[2, codec_eos], original[2, codec_eos])
+
+
+def test_qwen3_tts_counts_launched_steps_toward_the_eos_hold() -> None:
+    """With decode lookahead, a step launched but not yet read back is a generated frame; ignoring it held EOS one frame too long."""
+    codec_eos = 2150
+    runner = make_runner(vocab_size=3072, codec_eos_token_id=codec_eos)
+    logits = torch.zeros(2, 3072)
+
+    runner.apply_codec_suppress_tokens(
+        types.SimpleNamespace(next_token_logits=logits),
+        [
+            make_scheduled_request(
+                mask_leading_silence=False, generated_frames=1, unresolved_launches=1
+            ),
+            make_scheduled_request(
+                mask_leading_silence=False, generated_frames=1, unresolved_launches=0
+            ),
+        ],
+    )
+
+    assert logits[0, codec_eos] == 0
+    assert torch.isneginf(logits[1, codec_eos])
 
 
 @pytest.mark.accelerator

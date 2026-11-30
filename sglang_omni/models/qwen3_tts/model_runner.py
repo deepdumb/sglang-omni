@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, TypedDict
 
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import GenerationBatchResult
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
     from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
     from sglang_omni.models.qwen3_tts.sglang_model import (
@@ -41,6 +44,20 @@ else:
 
 # note (ratish): official qwen-tts generates the talker with min_new_tokens=2; an EOS on the first frame ended a request with no audio.
 QWEN3_TTS_MIN_NEW_FRAMES = 2
+
+
+@dataclass(kw_only=True)
+class Qwen3TTSLaunchedStep:
+    """A launched decode step: its layer-0 ids staged on the host, and its codes copied before the next predictor graph overwrites the shared buffers."""
+
+    host_token_ids: torch.Tensor
+    codes: torch.Tensor
+    codes_ready: torch.Event | None
+
+
+def frames_before_step(request_data: Qwen3TTSSGLangRequestData) -> int:
+    """Frames a request has before the step being sampled, counting launched steps not yet read back."""
+    return len(request_data.output_codes) + request_data.unresolved_launches
 
 
 class Qwen3TTSModelInfo(TypedDict):
@@ -66,6 +83,8 @@ class Qwen3TTSModelRunner(ModelRunner):
     ) -> None:
         super().__init__(tp_worker, output_processor)
         self.has_pending_code_step = False
+        self.resolved_launch: Qwen3TTSLaunchedStep | None = None
+        self.scheduler_sampling_info: SamplingBatchInfo | None = None
         self.row_ids_cache: torch.Tensor | None = None
         self.leading_silence_mask_frames = leading_silence_mask_frames
         self.silence_codec_ids = silence_codec_ids
@@ -145,11 +164,96 @@ class Qwen3TTSModelRunner(ModelRunner):
         del forward_batch, schedule_batch, requests
         return True
 
+    def execution_context(
+        self,
+        schedule_batch: ScheduleBatch,
+        *,
+        isolate_sampling: bool = False,
+    ) -> AbstractContextManager[None]:
+        # note (jagdish): the forward samples from a copy of this state, so a launch records its tokens here.
+        self.scheduler_sampling_info = schedule_batch.sampling_info
+        return super().execution_context(
+            schedule_batch, isolate_sampling=isolate_sampling
+        )
+
     def lookahead_eligible(self, batch: ScheduleBatch | None) -> bool:
-        # note(ratish): the lookahead's launch and resolve hooks do not run the
-        # codec collect, they would feed token embeddings back.
-        del batch
-        return False
+        """Repetition penalty is recorded at launch, and recording a token twice leaves it unchanged; count-based terms would read history a step stale."""
+        if batch is None:
+            return False
+        else:
+            pass
+        return all(
+            request.sampling_params.frequency_penalty == 0.0
+            and request.sampling_params.presence_penalty == 0.0
+            and request.sampling_params.min_new_tokens == 0
+            and request.custom_logit_processor is None
+            and request.beam_group is None
+            for request in batch.reqs
+        )
+
+    def post_decode_launch(
+        self,
+        result: GenerationBatchResult,
+        forward_batch: ForwardBatch | None,
+        requests: list[SchedulerRequest],
+    ) -> Qwen3TTSLaunchedStep | None:
+        """Run the predictor for this step and stage what the next launch and this step's resolve read, without waiting on the device."""
+        if not requests:
+            return None
+        else:
+            pass
+        assert forward_batch is not None and forward_batch.forward_mode.is_decode()
+        layer0_ids = result.next_token_ids
+        orchestrator = self.scheduler_sampling_info.penalizer_orchestrator
+        if orchestrator is not None and orchestrator.is_required:
+            orchestrator.cumulate_output_tokens(layer0_ids.to(torch.int64))
+        else:
+            pass
+        self.collect_codes(result, forward_batch, None, requests)
+        self.has_pending_code_step = False
+        batch_size = len(requests)
+        codes = self.model.output_codes[:batch_size].detach().clone()
+        embeds = self.model.output_embeds[:batch_size].detach().clone()
+        codes_ready = None
+        if self.codes_event_module is not None:
+            codes_ready = self.codes_event_module.Event()
+            codes_ready.record()
+        else:
+            pass
+        for row_idx, sched_req in enumerate(requests):
+            sched_req.data.unresolved_launches += 1
+            if sched_req.data.req.inflight_middle_chunks > 0:
+                continue
+            else:
+                pass
+            # note (jagdish): the next launch reads this step's feedback before this step resolves.
+            sched_req.data.pending_feedback_queue.append(embeds[row_idx])
+        host_token_ids = self.next_host_staging((batch_size,), layer0_ids.dtype)
+        host_token_ids[:batch_size].copy_(layer0_ids[:batch_size], non_blocking=True)
+        return Qwen3TTSLaunchedStep(
+            host_token_ids=host_token_ids[:batch_size],
+            codes=codes,
+            codes_ready=codes_ready,
+        )
+
+    def post_decode_resolve(
+        self,
+        launch_buf: Qwen3TTSLaunchedStep | None,
+        result: GenerationBatchResult,
+        forward_batch: ForwardBatch | None,
+        schedule_batch: ScheduleBatch,
+        requests: list[SchedulerRequest],
+    ) -> None:
+        if launch_buf is None or not requests:
+            return
+        else:
+            pass
+        for sched_req in requests:
+            sched_req.data.unresolved_launches -= 1
+        result.next_token_ids = launch_buf.host_token_ids
+        self.stage_token_ids(result, launch_buf.host_token_ids)
+        self.resolved_launch = launch_buf
+        self.has_pending_code_step = True
 
     # ------------------------------------------------------------------
     # Qwen3-TTS logit shaping
@@ -182,7 +286,7 @@ class Qwen3TTSModelRunner(ModelRunner):
         else:
             active_logits[:, suppress_start:suppress_stop] = float("-inf")
         for row_index, scheduled_request in enumerate(requests):
-            if len(scheduled_request.data.output_codes) < QWEN3_TTS_MIN_NEW_FRAMES:
+            if frames_before_step(scheduled_request.data) < QWEN3_TTS_MIN_NEW_FRAMES:
                 # note (ratish): a slice fills on the device; assigning one element copies a host scalar and waits for the stream.
                 active_logits[row_index, codec_eos : codec_eos + 1] = float("-inf")
             else:
@@ -195,7 +299,7 @@ class Qwen3TTSModelRunner(ModelRunner):
             for row_index, scheduled_request in enumerate(requests):
                 if (
                     scheduled_request.data.mask_leading_silence
-                    and len(scheduled_request.data.output_codes)
+                    and frames_before_step(scheduled_request.data)
                     < self.leading_silence_mask_frames
                 ):
                     active_logits[row_index].index_fill_(
@@ -276,19 +380,31 @@ class Qwen3TTSModelRunner(ModelRunner):
         # Note: (Jiaxin Deng) per-row clones were a c32 decode-loop hot spot;
         # rows must stay views of a snapshot, never of the reused graph buffers.
         batch_size = len(scheduler_output.requests)
-        codes_snap = self.model.output_codes[:batch_size].detach().clone()
-        embeds_snap = self.model.output_embeds[:batch_size].detach().clone()
-        codes_ready = None
-        if self.codes_event_module is not None:
-            codes_ready = self.codes_event_module.Event()
-            codes_ready.record()
+        launched = self.resolved_launch
+        self.resolved_launch = None
+        if launched is not None:
+            codes_snap = launched.codes
+            embeds_snap = None
+            codes_ready = launched.codes_ready
         else:
-            pass
+            codes_snap = self.model.output_codes[:batch_size].detach().clone()
+            embeds_snap = self.model.output_embeds[:batch_size].detach().clone()
+            codes_ready = None
+            if self.codes_event_module is not None:
+                codes_ready = self.codes_event_module.Event()
+                codes_ready.record()
+            else:
+                pass
         for row_idx, sched_req in enumerate(scheduler_output.requests):
             req_output = outputs[sched_req.request_id]
             # note (ratish): a middle prefill chunk samples at a prompt row; SGLang drops
             # that token, so it gives no frame, feedback or stream chunk either.
             if sched_req.data.req.inflight_middle_chunks > 0 or req_output.data is None:
+                continue
+            elif launched is not None and (
+                sched_req.data.req.finished() or sched_req.data.req.is_retracted
+            ):
+                # note (jagdish): a lookahead step launched after the request's last frame.
                 continue
             else:
                 pass
@@ -301,7 +417,10 @@ class Qwen3TTSModelRunner(ModelRunner):
             sched_req.data.output_codes.append(code_chunk)
             sched_req.data.latest_stream_code_chunk = code_chunk
             sched_req.data.codes_ready_event = codes_ready
-            sched_req.data.pending_feedback_queue.append(embeds_snap[row_idx])
+            if embeds_snap is not None:
+                sched_req.data.pending_feedback_queue.append(embeds_snap[row_idx])
+            else:
+                pass
 
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:
         return {
