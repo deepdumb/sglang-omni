@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, overload
 
 import torch
+from transformers import masking_utils
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -104,6 +105,26 @@ def patch_mask_factories() -> None:
         setattr(masking_utils, name, make_mask_factory_compat(original, name))
 
 
+def patch_mask_tracing_for_xpu_capture() -> None:
+    """Treat an XPU graph capture as tracing in the Transformers mask helpers, as they treat a CUDA capture.
+
+    Outside tracing, find_packed_sequence_indices reads the device with .all(), which fails inside a capture.
+    """
+    original = masking_utils.is_tracing
+    if getattr(original, _PATCHED_FLAG, False):
+        return
+    else:
+        pass
+
+    def is_tracing(tensor: torch.Tensor | None = None) -> bool:
+        return original(tensor) or (
+            torch.xpu.is_available() and torch.xpu.is_current_stream_capturing()
+        )
+
+    setattr(is_tracing, _PATCHED_FLAG, True)
+    masking_utils.is_tracing = is_tracing
+
+
 def apply_qwen_tts_transformers_compatibility_patches() -> None:
     """Patch Transformers APIs expected by qwen-tts."""
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -114,6 +135,7 @@ def apply_qwen_tts_transformers_compatibility_patches() -> None:
         # registry by key, and the pinned Transformers registers only the scaled types.
         ROPE_INIT_FUNCTIONS.setdefault("default", compute_default_rope_parameters)
         patch_mask_factories()
+        patch_mask_tracing_for_xpu_capture()
 
         current = generic.check_model_inputs
         if getattr(current, _PATCHED_FLAG, False):

@@ -42,6 +42,7 @@ def restore_transformers_globals():
         for name in compat._MASK_FACTORY_NAMES  # noqa: leading-underscore  # production name
     }
     saved_check_model_inputs = generic.check_model_inputs
+    saved_is_tracing = masking_utils.is_tracing
     saved_rope = ROPE_INIT_FUNCTIONS.get("default")
     rope_was_set = "default" in ROPE_INIT_FUNCTIONS
     try:
@@ -50,6 +51,7 @@ def restore_transformers_globals():
         for name, original in saved_masks.items():
             setattr(masking_utils, name, original)
         generic.check_model_inputs = saved_check_model_inputs
+        masking_utils.is_tracing = saved_is_tracing
         if rope_was_set:
             ROPE_INIT_FUNCTIONS["default"] = saved_rope
         else:
@@ -194,6 +196,28 @@ def test_shim_is_a_no_op_when_transformers_already_accepts_input_embeds(
     compat.apply_qwen_tts_transformers_compatibility_patches()
 
     assert masking_utils.create_causal_mask is already_compatible
+
+
+def test_mask_helpers_skip_the_packed_sequence_read_inside_an_xpu_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find_packed_sequence_indices read the device with .all() inside an XPU graph capture, which faults the capture."""
+    capturing = False
+    monkeypatch.setattr(masking_utils, "is_tracing", lambda tensor=None: False)
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.xpu, "is_current_stream_capturing", lambda: capturing, raising=False
+    )
+    position_ids = torch.arange(4).view(1, 4)
+
+    compat.apply_qwen_tts_transformers_compatibility_patches()
+
+    assert masking_utils.find_packed_sequence_indices(position_ids) is None
+    capturing = True
+    assert torch.equal(
+        masking_utils.find_packed_sequence_indices(position_ids),
+        torch.zeros((1, 4), dtype=torch.long),
+    )
 
 
 def test_documented_install_commands_keep_no_deps() -> None:

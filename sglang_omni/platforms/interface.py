@@ -270,6 +270,10 @@ class OmniPlatform(DeviceMixin):
         warmup captures."""
         return True
 
+    def enable_tts_vocoder_full_decode_graph(self) -> bool:
+        """Whether a non-CUDA device captures the Qwen3-TTS 1.7B vocoder's bucketed whole-utterance decode graphs."""
+        return False
+
     def enable_thinker_decode_graph(self) -> bool:
         return True
 
