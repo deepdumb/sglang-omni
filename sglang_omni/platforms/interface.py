@@ -270,6 +270,10 @@ class OmniPlatform(DeviceMixin):
         warmup captures."""
         return True
 
+    def enable_tts_predictor_fused_sampler(self) -> bool:
+        """Whether the Qwen3-TTS code predictor draws its seeded top-k codes with the token-exact one-launch kernel."""
+        return False
+
     def enable_thinker_decode_graph(self) -> bool:
         return True
 

@@ -67,6 +67,10 @@ from sglang_omni.models.qwen3_tts.sampling_kernels import (
 from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
     Qwen3TTSSpeakerEncoderCudaGraphRunner,
 )
+from sglang_omni.models.qwen3_tts.xpu_predictor_sampler import (
+    PREDICTOR_SAMPLER_MAX_TOP_K,
+    sample_top_k_and_gather,
+)
 from sglang_omni.platforms import current_platform
 from sglang_omni.platforms.device_graph import ReplayableGraph
 from sglang_omni.sampling.sampler_compile import (
@@ -1223,6 +1227,15 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
         self.sub_sampled_has_top_p = False
         self.sub_sampled_max_top_k = 0
         self.sub_sampled_has_unbounded_top_k = False
+        self.sub_sampler_scratch = (
+            torch.empty(
+                max_batch_size * PREDICTOR_SAMPLER_MAX_TOP_K,
+                device=device,
+                dtype=torch.int32,
+            )
+            if current_platform.enable_tts_predictor_fused_sampler()
+            else None
+        )
         self.decode_prep_rids: list[tuple[str, int]] | None = None
         self.decode_prep_epoch = 0
         self.predictor_graph_batch_sizes = self.normalize_predictor_graph_batch_sizes(
@@ -1994,6 +2007,32 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
                 out_codes=output_codes,
             )
             return embedding, projected
+        elif (
+            self.sub_sampler_scratch is not None
+            and self.sub_has_sampled_rows
+            and not self.sub_has_argmax_rows
+            and not self.sub_sampled_has_top_p
+            and not self.sub_sampled_has_unbounded_top_k
+            and sub_positions is not None
+            and embedding_buffer is not None
+            and embedding_buffer.dtype == accumulated.dtype
+            and sample_top_k_and_gather(
+                logits=logits,
+                temperatures=self.sub_temperature_tensor[: logits.shape[0]],
+                top_ks=self.sub_top_k_tensor[: logits.shape[0]],
+                seeds=self.sub_sampling_seed_tensor[: logits.shape[0]],
+                positions=sub_positions,
+                codes=output_codes,
+                embedding_table=codec_table,
+                gathered=embedding_buffer,
+                accumulated=accumulated,
+                projected_table=projected_table,
+                projected=projected_buffer,
+                scratch=self.sub_sampler_scratch,
+                max_top_k=self.sub_sampled_max_top_k,
+            )
+        ):
+            return embedding_buffer, projected_buffer
         elif (
             not use_cutedsl
             and embedding_buffer is not None
