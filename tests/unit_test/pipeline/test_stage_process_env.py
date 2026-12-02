@@ -123,6 +123,38 @@ def test_spawn_env_applies_cpu_plan_and_respects_parent(
     assert "SGLANG_OMNI_OMP_FROM_CPU_PLAN" not in os.environ
 
 
+@pytest.mark.parametrize("parent_allocator_config", [None, "max_split_size_mb:128"])
+def test_spawn_env_applies_platform_defaults_and_respects_parent(
+    monkeypatch: pytest.MonkeyPatch, parent_allocator_config: str | None
+) -> None:
+    """On XPU, captured graphs faulted once the default oneDNN primitive cache evicted their kernels, and a fragmented caching allocator ran the card out of memory."""
+    from sglang_omni.platforms.xpu import (
+        XPU_ONEDNN_PRIMITIVE_CACHE_CAPACITY,
+        XPU_PYTORCH_ALLOC_CONF,
+        XPUOmniPlatform,
+    )
+
+    monkeypatch.setattr(stage_workers, "current_platform", XPUOmniPlatform())
+    monkeypatch.delenv("ONEDNN_PRIMITIVE_CACHE_CAPACITY", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    if parent_allocator_config is not None:
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", parent_allocator_config)
+    else:
+        pass
+
+    with patched_spawn_env(worker_spec(StageLaunchConfig(stage_name="tts_engine"))):
+        assert (
+            os.environ["ONEDNN_PRIMITIVE_CACHE_CAPACITY"]
+            == XPU_ONEDNN_PRIMITIVE_CACHE_CAPACITY
+        )
+        assert os.environ["PYTORCH_ALLOC_CONF"] == (
+            parent_allocator_config or XPU_PYTORCH_ALLOC_CONF
+        )
+
+    assert "ONEDNN_PRIMITIVE_CACHE_CAPACITY" not in os.environ
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == parent_allocator_config
+
+
 @pytest.mark.parametrize(
     "env_defaults,extra_env,expected_threads",
     [

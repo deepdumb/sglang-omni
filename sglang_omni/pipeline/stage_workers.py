@@ -306,6 +306,11 @@ def patched_spawn_env(
         pass
 
     worker_process_env = get_worker_process_env(spec)
+    platform_env_defaults = {
+        name: value
+        for name, value in current_platform.get_process_env_defaults().items()
+        if name not in os.environ
+    }
     compat_env_defaults = get_gpu_compat_env_defaults(
         {
             **os.environ,
@@ -315,6 +320,7 @@ def patched_spawn_env(
     )
     updates = {
         **env_default_updates,
+        **platform_env_defaults,
         **compat_env_defaults,
         **worker_process_env,
         "SGLANG_OMNI_PLATFORM_SPEC": get_platform_spec(current_platform),

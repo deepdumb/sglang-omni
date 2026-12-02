@@ -180,6 +180,10 @@ class OmniPlatform(DeviceMixin):
         """Return per-process environment overrides needed before child startup."""
         return {}
 
+    def get_process_env_defaults(self) -> dict[str, str]:
+        """Environment defaults every stage process starts with; a value already set in the environment wins."""
+        return {}
+
     def get_intra_node_transport(self) -> TransportKind:
         """Get TransportKind between devices on the same node"""
         from sglang_omni.comm.data_ref import TransportKind
