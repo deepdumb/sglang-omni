@@ -26,6 +26,14 @@ else:
     pass
 
 
+# note (jagdish): captured XPU graphs reference oneDNN primitives without owning them; once serving compiles new shapes, the default 1024-entry primitive cache evicts them and the next replay faults.
+XPU_ONEDNN_PRIMITIVE_CACHE_CAPACITY = "65536"
+# note (jagdish): varied request shapes fragment the caching allocator until oneDNN and Level Zero allocations outside it fail; expandable segments are not an option, they remap memory under captured graphs.
+XPU_PYTORCH_ALLOC_CONF = (
+    "roundup_power2_divisions:4,max_split_size_mb:256,garbage_collection_threshold:0.7"
+)
+
+
 class XPUOmniPlatform(XpuDeviceMixin, OmniPlatform):
     def set_device(self, device: "torch.device | int") -> None:
         index = device.index if isinstance(device, torch.device) else int(device)
@@ -74,6 +82,12 @@ class XPUOmniPlatform(XpuDeviceMixin, OmniPlatform):
 
     def enable_tts_vocoder_fast_path(self) -> bool:
         return False
+
+    def get_process_env_defaults(self) -> dict[str, str]:
+        return {
+            "ONEDNN_PRIMITIVE_CACHE_CAPACITY": XPU_ONEDNN_PRIMITIVE_CACHE_CAPACITY,
+            "PYTORCH_ALLOC_CONF": XPU_PYTORCH_ALLOC_CONF,
+        }
 
     def enable_thinker_decode_graph(self) -> bool:
         # Capture leaves the scheduler thread's stream recording; host reads fail.
