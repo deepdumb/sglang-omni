@@ -553,6 +553,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             "prefill_coalesce_requests": self.prefill_coalesce_requests,
             "prefill_coalesce_wait_ms": self.prefill_coalesce_wait_ms,
             "should_run_top_priority_stream": current_platform.is_cuda(),
+            "enable_async_decode": current_platform.enable_tts_decode_lookahead(),
         }
 
     def make_abort_callback(self) -> Callable[[str], None]:

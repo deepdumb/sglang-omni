@@ -75,6 +75,9 @@ class XPUOmniPlatform(XpuDeviceMixin, OmniPlatform):
     def enable_tts_vocoder_fast_path(self) -> bool:
         return False
 
+    def enable_tts_decode_lookahead(self) -> bool:
+        return True
+
     def enable_thinker_decode_graph(self) -> bool:
         # Capture leaves the scheduler thread's stream recording; host reads fail.
         return False

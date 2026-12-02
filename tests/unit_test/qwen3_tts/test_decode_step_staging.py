@@ -4,8 +4,9 @@
 The layer 0 token id is the only value the host reads from a step, so its
 pinned copy is enqueued before the predictor and the finalize wait returns
 while the predictor still runs. The code and feedback rows keep coming from a
-snapshot taken behind the predictor. The runner is sync only: its collect has
-no launch and resolve halves, so it never takes the lookahead path.
+snapshot taken behind the predictor. With decode lookahead the snapshot is
+taken at launch, because the next launch overwrites the predictor buffers
+before the step resolves.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ def make_runner(code_predictor_forward, device: torch.device) -> Qwen3TTSModelRu
     runner.token_id_host_slot = 0
     runner.token_id_events = []
     runner.token_id_event_slot = 0
+    runner.resolved_launch = None
     runner.model = SimpleNamespace(
         config=SimpleNamespace(codec_eos_token_id=EOS),
         code_predictor_forward=code_predictor_forward,
@@ -61,7 +63,11 @@ def step(ids: torch.Tensor):
         SimpleNamespace(
             request_id=f"r{row}",
             data=Qwen3TTSSGLangRequestData(
-                req=SimpleNamespace(inflight_middle_chunks=0)
+                req=SimpleNamespace(
+                    inflight_middle_chunks=0,
+                    finished=lambda: False,
+                    is_retracted=False,
+                )
             ),
         )
         for row in range(batch_size)
@@ -138,20 +144,102 @@ def test_a_middle_prefill_chunk_does_not_advance_its_generation_step():
     assert runner.finalize_skip_rids(SimpleNamespace(requests=requests)) == {"r1"}
 
 
-def test_lookahead_is_never_eligible():
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    history_free = SimpleNamespace(
-        sampling_params=SimpleNamespace(
-            repetition_penalty=1.0,
-            frequency_penalty=0.0,
-            presence_penalty=0.0,
-            min_new_tokens=0,
-        ),
+def history(**overrides: float) -> SimpleNamespace:
+    sampling_params = {
+        "repetition_penalty": 1.05,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "min_new_tokens": 0,
+        **overrides,
+    }
+    return SimpleNamespace(
+        sampling_params=SimpleNamespace(**sampling_params),
         custom_logit_processor=None,
+        beam_group=None,
     )
 
-    assert runner.lookahead_eligible(SimpleNamespace(reqs=[history_free])) is False
-    assert runner.lookahead_eligible(SimpleNamespace(reqs=[])) is False
+
+def test_lookahead_takes_repetition_penalty_but_not_count_based_terms():
+    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
+
+    assert runner.lookahead_eligible(SimpleNamespace(reqs=[history()])) is True
+    assert (
+        runner.lookahead_eligible(
+            SimpleNamespace(reqs=[history(), history(frequency_penalty=0.5)])
+        )
+        is False
+    )
+    assert (
+        runner.lookahead_eligible(SimpleNamespace(reqs=[history(min_new_tokens=4)]))
+        is False
+    )
+    assert runner.lookahead_eligible(None) is False
+
+
+def run_lookahead_step(
+    ids: torch.Tensor, *, finished_rows: tuple[int, ...] = ()
+) -> list[SimpleNamespace]:
+    """Launch a step, let the next launch overwrite the predictor buffers, then resolve it."""
+    holder: dict[str, Qwen3TTSModelRunner] = {}
+
+    def code_predictor_forward(layer0_codes, hidden, semantic_positions=None):
+        batch_size = layer0_codes.shape[0]
+        holder["runner"].model.output_codes[:batch_size] = layer0_codes + torch.arange(
+            3
+        )
+        holder["runner"].model.output_embeds[:batch_size] = layer0_codes.to(
+            torch.float32
+        )
+
+    runner = make_runner(code_predictor_forward, torch.device("cpu"))
+    holder["runner"] = runner
+    runner.scheduler_sampling_info = SimpleNamespace(penalizer_orchestrator=None)
+    # note (jagdish): pinned host memory needs an accelerator, and the staging copy is not under test.
+    runner.next_host_staging = lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    result, forward_batch, requests = step(ids)
+
+    launched = runner.post_decode_launch(result, forward_batch, requests)
+    assert [request.data.unresolved_launches for request in requests] == [1] * len(
+        requests
+    )
+    runner.model.output_codes.zero_()
+    runner.model.output_embeds.zero_()
+    runner.post_decode_resolve(launched, result, forward_batch, object(), requests)
+    for row in finished_rows:
+        requests[row].data.req.finished = lambda: True
+    outputs = {
+        request.request_id: RequestOutput(request.request_id, data=int(ids[row]))
+        for row, request in enumerate(requests)
+    }
+    runner.post_process_outputs(result, SimpleNamespace(requests=requests), outputs)
+    assert result.next_token_ids.tolist() == ids.tolist()
+    assert [request.data.unresolved_launches for request in requests] == [0] * len(
+        requests
+    )
+    return requests
+
+
+def test_a_launched_step_resolves_to_the_frames_and_feedback_of_the_sync_step():
+    requests = run_lookahead_step(torch.tensor([7, EOS, 9], dtype=torch.long))
+
+    assert [c.tolist() for c in requests[0].data.output_codes] == [[7, 8, 9]]
+    assert [f.tolist() for f in requests[0].data.pending_feedback_queue] == [[7.0, 7.0]]
+    assert requests[1].data.output_codes == []
+    assert [f.tolist() for f in requests[1].data.pending_feedback_queue] == [
+        [float(EOS), float(EOS)]
+    ]
+    assert [c.tolist() for c in requests[2].data.output_codes] == [[9, 10, 11]]
+    assert [request.data.speech_output_tokens for request in requests] == [1, 1, 1]
+
+
+def test_a_step_launched_after_the_last_frame_adds_no_frame():
+    requests = run_lookahead_step(
+        torch.tensor([7, 9], dtype=torch.long), finished_rows=(0,)
+    )
+
+    assert requests[0].data.output_codes == []
+    assert requests[0].data.speech_output_tokens == 0
+    assert [c.tolist() for c in requests[1].data.output_codes] == [[9, 10, 11]]
 
 
 @pytest.mark.accelerator
